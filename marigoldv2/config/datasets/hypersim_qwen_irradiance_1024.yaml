@@ -1,0 +1,77 @@
+# The builder checks native 1024 x 768 dimensions. No resize is needed.
+irradiance_dataset:
+  train:
+    hypersim_train_irradiance_qwen_1024:
+      name: GenericDataset
+      disp_name: hypersim_train_irradiance_qwen_1024
+      sampling_weight: 1.0
+      manifest_cfg:
+        name: GenericManifest
+        manifest_graph:
+          - LoadHypersimIrradianceManifest: &pool
+              base_dir: ${oc.env:HYPERSIM_IRRADIANCE_DATASET_DIR,${oc.env:DEPTH_ASSETS_DIR,./assets}/datasets/marigold_train_irradiance}
+              split: train
+              source_split: train
+              selection: exclude_holdout
+              holdout_samples: 200
+              seed: 42
+      transform:
+        - &rgb
+          ReadRGBImage:
+            key: rgb_path
+            name: rgb
+            use_rel_dir: false
+            set_as_orig_res: true
+            save_orig: true
+        - &irradiance
+          ReadRGBAlbedoNpy:
+            key: irradiance_path
+            output_key: irradiance_gt
+        - RandomHorizontalFlipAlbedo:
+            p: 0.5
+            include_keys: [rgb_norm, rgb_int, irradiance_gt, valid_mask]
+  val:
+    hypersim_val_irradiance_qwen_1024:
+      name: GenericDataset
+      disp_name: hypersim_val_irradiance_qwen_1024
+      manifest_cfg:
+        name: GenericManifest
+        manifest_graph:
+          - LoadHypersimIrradianceManifest: &holdout
+              <<: *pool
+              split: val
+              selection: holdout
+      transform: [*rgb, *irradiance]
+      validation_steps:
+        - RunInference: {}
+        - ComputeIrradianceMetrics: {}
+  vis:
+    hypersim_vis_irradiance_qwen_1024:
+      name: GenericDataset
+      disp_name: hypersim_vis_irradiance_qwen_1024
+      manifest_cfg:
+        name: GenericManifest
+        manifest_graph:
+          - LoadHypersimIrradianceManifest:
+              <<: *holdout
+              split: vis
+              max_samples: 8
+      transform: [*rgb, *irradiance]
+      validation_steps:
+        - RunInference: {}
+        - VisualizeRGB:
+            batch_key: rgb_norm
+            folder_name: input_rgb
+            file_path_key: rgb_path
+            value_range: [-1, 1]
+        - VisualizeRGBAlbedo:
+            batch_key: irradiance_gt
+            folder_name: irradiance_gt
+        - VisualizeRGBAlbedo:
+            batch_key: out/irradiance_pred
+            folder_name: irradiance_prediction
+        - VisualizeAlbedoAbsoluteError:
+            pred_key: out/irradiance_pred
+            gt_key: irradiance_gt
+            folder_name: irradiance_absolute_error
+        - VisualizeIrradianceComparison: {}

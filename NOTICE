@@ -14,3 +14,8 @@ Lotus-2 (https://github.com/EnVision-Research/Lotus).
 
 The depth-completion preprocessing workflow follows the dataset layout and
 preprocessing protocol from Marigold-DC (https://github.com/prs-eth/Marigold-DC).
+
+The irradiance builder implements the Khronos PBR Neutral equations in NumPy.
+Specification copyright 2024 The Khronos Group Inc., licensed under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/).
+https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/README.md

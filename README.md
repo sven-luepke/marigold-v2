@@ -312,6 +312,24 @@ bash scripts/hypersim_albedo/download_and_preprocess_hypersim_albedo.sh         
 The two Hypersim scripts run the Marigold V1.1 preprocessors scene by scene and
 resume after interruption; see their READMEs under `scripts/`.
 
+**Training an irradiance model.** After accepting the DINOv3 terms and signing
+in as above, run these commands from the repository root.
+
+```bash
+python scripts/download_assets.py --skip-datasets --include-dinov3
+bash scripts/hypersim_irradiance/download_and_preprocess_hypersim_irradiance.sh
+python marigoldv2/script/train/train.py \
+  --config marigoldv2/experiments/qwen_irradiance/training_irradiance.yaml \
+  --output_dir output/train_runs --no_wandb
+```
+
+The [irradiance builder](scripts/hypersim_irradiance/README.md) downloads
+HDR color and diffuse illumination directly from Hypersim. It applies Khronos
+PBR Neutral to both at 1024 × 768. Training uses the native resolution and the
+albedo recipe, including its fixed prompt embedding, 200-image holdout, masked
+RGB L1 and DINOv3 losses, and 30k-step schedule. Irradiance LoRA training
+loads the frozen transformer weights in BF16 without quantization.
+
 **Reproducing the depth model.**
 
 ```bash

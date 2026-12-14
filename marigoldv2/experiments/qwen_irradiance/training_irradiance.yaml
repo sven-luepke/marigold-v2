@@ -1,0 +1,38 @@
+# Share the albedo prompt, model, loss weights, and optimization schedule.
+base_config:
+  - marigoldv2/experiments/20260803_qwen_albedo/training_albedo.yaml
+  - marigoldv2/config/datasets/hypersim_qwen_irradiance_1024.yaml
+
+register_modules:
+  - marigoldv2.dataset.generic_dataset
+  - marigoldv2.dataset.dataloading.transform
+  - marigoldv2.dataset.manifest.manifest
+  - marigoldv2.dataset.manifest.manifest_transforms
+  - marigoldv2.validation.validate_steps
+  - marigoldv2.loss.loss
+  - marigoldv2.experiments.20260316_qwen_depth.network_graph
+  - marigoldv2.experiments.20260316_qwen_depth.component_loader
+  - marigoldv2.experiments.20260803_qwen_albedo.network_graph
+  - marigoldv2.experiments.20260803_qwen_albedo.loss
+  - marigoldv2.experiments.qwen_irradiance.data
+  - marigoldv2.experiments.qwen_irradiance.validation
+
+dataset: ${irradiance_dataset}
+validation:
+  main_val_metric: irradiance_mae
+network_graph:
+  RGBAlbedoPrediction:
+    kwargs:
+      output_key: irradiance_pred
+loss_graph:
+  MaskedRGBAlbedoL1Loss:
+    pred_key: out/irradiance_pred
+    gt_key: irradiance_gt
+    loss_name: masked_rgb_irradiance_l1_loss
+  DinoV3SpatialLoss:
+    pred_key: out/irradiance_pred
+    gt_key: irradiance_gt
+    loss_name: dinov3_gt_irradiance_spatial_loss
+optimization:
+  quantization:
+    level: "none"
