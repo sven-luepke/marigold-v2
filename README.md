@@ -1,12 +1,18 @@
 > [!NOTE]
-> **Faster irradiance training.** On one H200 at 1024 × 768, compiling the
-> transformer blocks and VAE increased throughput by **48%** over the optimized
-> eager run. Mean step time fell from **0.981 s to 0.663 s** and peak allocated
-> GPU memory from **84.0 to 71.1 GiB**. Both runs used the same 60 samples,
-> batch size one, BF16, and no gradient checkpointing. Timing excludes the first
-> 10 steps. Compilation added about 44 seconds at startup. These measurements
-> cover training speed only. See [irradiance training](#training-an-irradiance-model)
-> and [checkpoint export](#publishing-and-reusing-irradiance-weights).
+> **What this fork adds to the [original Marigold V2 repository](https://github.com/huawei-bayerlab/marigold-v2)**
+>
+> This fork adapts the upstream albedo pipeline to estimate **diffuse irradiance**
+> from a single RGB image. It adds native-resolution Hypersim preprocessing,
+> [BF16 training](#training-an-irradiance-model), `--modality irradiance` for
+> inference, and [checkpoint export](#publishing-and-reusing-irradiance-weights).
+> See the [trained weights and example predictions](https://huggingface.co/KnighTec/marigold-v2-irradiance).
+>
+> **Training speed within this fork.** Compiling the transformer blocks and VAE
+> with `torch.compile` increased throughput by **48%** over this fork's optimized
+> eager mode. Mean step time fell from **0.981 s to 0.663 s** and peak allocated
+> GPU memory from **84.0 to 71.1 GiB**. Both runs used the same 60 samples at
+> 1024 × 768 on one H200, batch size one, BF16, and no gradient checkpointing.
+> Timing excludes the first 10 steps. Compilation added about 44 seconds at startup.
 
 <div align="center">
 <h1>Marigold V2</h1>
