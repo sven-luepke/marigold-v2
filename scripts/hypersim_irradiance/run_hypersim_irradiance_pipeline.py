@@ -3,17 +3,19 @@
 
 import argparse
 import re
+import runpy
 import shutil
-import subprocess
-import sys
 import tempfile
 import time
+import zipfile
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from functools import cache
 from pathlib import Path
 
 import h5py
 import numpy as np
+import requests
 from PIL import Image
 
 
@@ -100,28 +102,98 @@ def load_splits(directory: Path):
     return splits
 
 
-def download_scene(args, scene: str, raw: Path) -> None:
-    for modality in ("color", "diffuse_illumination"):
-        command = [
-            sys.executable,
-            str(args.selective_downloader),
-            "--directory",
-            str(raw),
-            "--scene",
-            scene,
-            "--contains",
-            f".{modality}.hdf5",
-            "--overwrite",
-            "--silent",
-        ]
-        for attempt in range(5):
-            try:
-                subprocess.run(command, check=True)
-                break
-            except subprocess.CalledProcessError:
-                if attempt == 4:
-                    raise
-                time.sleep(5 * 2**attempt)
+class _Session(requests.Session):
+    def request(self, *args, **kwargs):
+        kwargs["timeout"] = (12, 50)
+        # Reject servers that ignore Range before buffering an entire scene.
+        kwargs["stream"] = True
+        response = super().request(*args, **kwargs)
+        if not response.ok or (
+            "Range" in response.request.headers and response.status_code != 206
+        ):
+            response.close()
+            response.raise_for_status()
+            raise OSError(f"Expected a partial response for {response.url}")
+        return response
+
+
+@cache
+def _load_downloader(path):
+    # Reuse the pinned Hypersim downloader's scene index and seekable ZIP reader.
+    downloader = runpy.run_path(str(path))
+    urls = {Path(url).stem: url for url in downloader["URLS"]}
+
+    class CachedWebFile(downloader["WebFile"]):
+        start = -1
+        buffer = b""
+
+        def read(self, n=None):
+            if n is None or n < 0:
+                n = self.available()
+            n = min(n, self.available())
+            if n <= 0:
+                return b""
+            end = self.offset + n
+            if self.offset < self.start or end > self.start + len(self.buffer):
+                self.start = self.offset
+                self.buffer = super().read(max(n, 8192))
+                self.offset = self.start
+                if len(self.buffer) < n:
+                    raise OSError(f"Short range response for {self.url}")
+            begin = self.offset - self.start
+            self.offset = end
+            return self.buffer[begin : begin + n]
+
+    return urls, CachedWebFile
+
+
+def _fetch_pair(archive, scene, rgb, raw):
+    camera, frame = Path(rgb).stem.removeprefix("rgb_").split("_fr")
+    prefix = f"{scene}/images/scene_{camera}_final_hdf5/frame.{frame}"
+    paths = []
+    for kind in ("color", "diffuse_illumination"):
+        entry = archive.getinfo(f"{prefix}.{kind}.hdf5")
+        # Fetch the local ZIP header and payload together. zipfile then reads
+        # from the cache and verifies the entry's CRC.
+        archive.fp.seek(entry.header_offset)
+        archive.fp.read(entry.compress_size + 1024)
+        path = raw / f"{camera}_{frame}_{kind}.hdf5"
+        path.write_bytes(archive.read(entry))
+        paths.append(path)
+    return paths
+
+
+def _download_and_convert(downloader, scene, pairs, raw, stage):
+    urls, web_file = _load_downloader(downloader)
+    done = 0
+    for attempt in range(6):
+        try:
+            with (
+                _Session() as session,
+                zipfile.ZipFile(web_file(urls[scene], session)) as archive,
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                pending = pool.submit(_fetch_pair, archive, scene, pairs[done][0], raw)
+                while done < len(pairs):
+                    inputs = pending.result()
+                    rgb, target = pairs[done]
+                    # Overlap conversion with just one more pair per worker.
+                    if done + 1 < len(pairs):
+                        pending = pool.submit(
+                            _fetch_pair, archive, scene, pairs[done + 1][0], raw
+                        )
+                    save_irradiance_pair(
+                        *inputs, stage / Path(rgb).name, stage / Path(target).name
+                    )
+                    for path in inputs:
+                        path.unlink()
+                    done += 1
+            return
+        except (requests.RequestException, zipfile.BadZipFile, OSError) as exc:
+            if attempt == 5 or done == len(pairs):
+                raise
+            print(f"Retrying {scene} at pair {done + 1} after {exc}")
+            time.sleep(2**attempt)
 
 
 def process_scene(args, folder: Path, pairs) -> None:
@@ -132,19 +204,11 @@ def process_scene(args, folder: Path, pairs) -> None:
         tempfile.TemporaryDirectory(dir=args.work_dir) as raw,
         tempfile.TemporaryDirectory(dir=destination.parent) as stage,
     ):
-        download_scene(args, folder.name, Path(raw))
-        images = Path(raw) / folder.name / "images"
-        for rgb, target in pairs:
-            camera, frame = Path(rgb).stem.removeprefix("rgb_").split("_fr")
-            source = images / f"scene_{camera}_final_hdf5"
-            save_irradiance_pair(
-                source / f"frame.{frame}.color.hdf5",
-                source / f"frame.{frame}.diffuse_illumination.hdf5",
-                Path(stage) / Path(rgb).name,
-                Path(stage) / Path(target).name,
-            )
+        _download_and_convert(
+            args.selective_downloader, folder.name, pairs, Path(raw), Path(stage)
+        )
         Path(stage).rename(destination)
-    print(f"Built {folder} ({len(pairs)} pairs)")
+    print(f"Built {folder} ({len(pairs)} pairs)", flush=True)
 
 
 def main() -> None:
@@ -176,12 +240,14 @@ def main() -> None:
     required = sum(map(len, pending.values())) * 768 * 1024 * 3 * (1 + 2)
     if shutil.disk_usage(args.output_dir).free < required:
         raise RuntimeError(f"Need {required / 1e9:.0f} GB free under {args.output_dir}")
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+    # Separate processes avoid serializing HDF5 reads on h5py's global lock.
+    scenes = sorted(pending, key=lambda folder: len(pending[folder]), reverse=True)
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
         jobs = [
-            pool.submit(process_scene, args, folder, pairs)
-            for folder, pairs in pending.items()
+            pool.submit(process_scene, args, folder, pending[folder])
+            for folder in scenes
         ]
-        for job in jobs:
+        for job in as_completed(jobs):
             job.result()
     for split, pairs in splits.items():
         path = args.output_dir / f"hypersim_filtered_{split}.txt"

@@ -3,9 +3,11 @@ import logging
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from bitsandbytes.functional import dequantize_4bit
 from diffusers import AutoencoderKLQwenImage, QwenImageTransformer2DModel
 from diffusers import BitsAndBytesConfig as DiffusersBitsAndBytesConfig
+from diffusers.models.autoencoders.autoencoder_kl_qwenimage import QwenImageCausalConv3d
 from peft import LoraConfig, prepare_model_for_kbit_training
 
 from marigoldv2.core.registry import REGISTRY, register
@@ -119,6 +121,42 @@ def _normalize_quant_level(level) -> str:
     return aliases[value]
 
 
+class _SingleFrameConv(QwenImageCausalConv3d):
+    """Keep the original 3D parameters and cache interface for Diffusers."""
+
+    def __init__(self, conv):
+        # Diffusers stores padding in F.pad order with all temporal padding
+        # on the left. Reuse the loaded parameters without drawing new weights.
+        pw, _, ph, _, pt, _ = conv._padding
+        with torch.device("meta"):
+            super().__init__(
+                conv.in_channels,
+                conv.out_channels,
+                conv.kernel_size,
+                conv.stride,
+                padding=(pt // 2, ph, pw),
+            )
+        self.weight = conv.weight
+        self.bias = conv.bias
+        self.train(conv.training)
+
+    def forward(self, x, cache_x=None):
+        if (
+            x.shape[2] != 1
+            or cache_x is not None
+            or self._padding[4] != self.kernel_size[0] - 1
+        ):
+            return super().forward(x, cache_x)
+        # With no history the earlier temporal slices multiply only zeros.
+        return F.conv2d(
+            x[:, :, 0],
+            self.weight[:, :, -1],
+            self.bias,
+            stride=self.stride[1:],
+            padding=(self._padding[2], self._padding[0]),
+        ).unsqueeze(2)
+
+
 @register("network_components")
 class LoadQwenImageEditVAE:
     """Load the Qwen-Image-Edit VAE; optionally make the decoder trainable."""
@@ -142,6 +180,11 @@ class LoadQwenImageEditVAE:
             trust_remote_code=True,
         )
 
+        if cfg.optimization.get("single_frame_vae", False):
+            for name, module in vae.named_modules():
+                if isinstance(module, QwenImageCausalConv3d):
+                    vae.set_submodule(name, _SingleFrameConv(module))
+
         vae.requires_grad_(False)
         if self.train_decoder:
             # Encoder and quant_conv stay frozen; post_quant_conv and decoder train.
@@ -152,9 +195,15 @@ class LoadQwenImageEditVAE:
             logging.info(
                 f"[Qwen-Image-Edit VAE] decoder unfrozen; trainable params: {n_train} / {n_total}"
             )
-        vae._supports_gradient_checkpointing = True
-        vae.enable_gradient_checkpointing()
+        if cfg.optimization.get("gradient_checkpointing", True):
+            vae._supports_gradient_checkpointing = True
+            vae.enable_gradient_checkpointing()
         vae.to(device, dtype=vae_dtype)
+        if cfg.optimization.get("compile_qwen", False):
+            # Compile in place so the trainer keeps the original parameter names.
+            vae.encoder.compile(dynamic=False)
+            vae.decoder.compile(dynamic=False)
+            logging.info("Enabled torch.compile for the Qwen VAE encoder and decoder.")
 
         logging.info("Loaded Qwen-Image-Edit VAE.")
         REGISTRY["network_components"][self.name] = vae
@@ -208,6 +257,12 @@ class LoadQwenImageEditTransformerFlexible:
         )
         if quantization_config is not None:
             transformer_kwargs["quantization_config"] = quantization_config
+        else:
+            # Evaluation runs without Accelerator.prepare, so place BF16 weights
+            # on the same device as the VAE during loading.
+            transformer_kwargs["device_map"] = torch.device(
+                "cuda" if torch.cuda.is_available() else "cpu"
+            )
 
         transformer = QwenImageTransformer2DModel.from_pretrained(**transformer_kwargs)
 
@@ -217,7 +272,8 @@ class LoadQwenImageEditTransformerFlexible:
             )
 
         transformer.requires_grad_(False)
-        transformer.enable_gradient_checkpointing()
+        if cfg.optimization.get("gradient_checkpointing", True):
+            transformer.enable_gradient_checkpointing()
 
         if quant_level == "4bit":
             _dequantize_modules_to_bf16(transformer, dequantize_modules)
@@ -241,6 +297,11 @@ class LoadQwenImageEditTransformerFlexible:
             if "lora_" in name:
                 p.data = p.data.to(torch.bfloat16)
                 p.requires_grad_(True)
+
+        if cfg.optimization.get("compile_qwen", False):
+            # Share a compiled graph across the fixed-resolution transformer blocks.
+            transformer.compile_repeated_blocks(dynamic=False, fullgraph=True)
+            logging.info("Enabled torch.compile for the Qwen transformer blocks.")
 
         trn = transformer.num_parameters(only_trainable=True)
         tot = transformer.num_parameters()

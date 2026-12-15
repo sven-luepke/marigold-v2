@@ -1,3 +1,13 @@
+> [!NOTE]
+> **Faster irradiance training.** On one H200 at 1024 × 768, compiling the
+> transformer blocks and VAE increased throughput by **48%** over the optimized
+> eager run. Mean step time fell from **0.981 s to 0.663 s** and peak allocated
+> GPU memory from **84.0 to 71.1 GiB**. Both runs used the same 60 samples,
+> batch size one, BF16, and no gradient checkpointing. Timing excludes the first
+> 10 steps. Compilation added about 44 seconds at startup. These measurements
+> cover training speed only. See [irradiance training](#training-an-irradiance-model)
+> and [checkpoint export](#publishing-and-reusing-irradiance-weights).
+
 <div align="center">
 <h1>Marigold V2</h1>
 <h3>Revisiting Diffusion Transformers for Monocular Depth Estimation</h3>
@@ -83,7 +93,7 @@ repository downloads goes to `assets/` (or `$DEPTH_ASSETS_DIR`).
 
 ## Checkpoints
 
-All checkpoints share the frozen Qwen-Image-Edit-2509 backbone and are stored as
+The released checkpoints share the frozen Qwen-Image-Edit-2509 backbone and are stored as
 `trainables.safetensors` (LoRA adapters and, where trained, the VAE decoder) in
 [huawei-bayerlab/marigold-v2-0](https://huggingface.co/huawei-bayerlab/marigold-v2-0). The
 depth checkpoints differ in how depth is parameterized before it enters the VAE
@@ -100,6 +110,7 @@ and in the training stage.
 | `depth/Uniform-layered` | see-through linear depth | LayeredDepth-Syn variant of `Uniform-base`. | not included |
 | `normals` | camera-space unit normals | angular loss + DINOv3 spatial perceptual loss + SinkLoss, VAE decoder fine-tuned, 30k steps | `training_normals.yaml` |
 | `albedo` | linear RGB albedo in [0, 1] | L1 + DINOv3 spatial perceptual loss, VAE decoder fine-tuned, 30k steps | `training_albedo.yaml` |
+| `irradiance` (separate [user export](#publishing-and-reusing-irradiance-weights)) | tone-mapped diffuse illumination in [0, 1] | BF16 backbone, LoRA and VAE decoder fine-tuning, 30k steps | `training_irradiance.yaml` |
 
 Depth configs live in `marigoldv2/experiments/20260316_qwen_depth/`, the normals
 and albedo configs in `marigoldv2/experiments/20260728_qwen_normals/` and
@@ -121,13 +132,13 @@ python scripts/infer.py --modality albedo  --image_dir /path/to/images --output_
 
 | Flag | Meaning |
 |---|---|
-| `--modality` | `depth` (default), `normals`, or `albedo`; selects the default checkpoint and prompt embedding |
+| `--modality` | `depth` (default), `normals`, `albedo`, or `irradiance`. Selects the default checkpoint and prompt embedding |
 | `--checkpoint` | checkpoint directory or Hugging Face `repo[/subfolder]`, e.g. `assets/checkpoints/Marigold-V2/depth/Log-layered` |
 | `--width`, `--height` | run at a fixed resolution instead of the native one (rounded up to a multiple of 16) |
 | `--seed` | seed for the VAE encoder sampling (default 2025) |
 
 Outputs mirror the input folder structure under `<output_dir>/images/`:
-`predictions_npy/*.npy` (depth: `[H, W]`; normals and albedo: `[3, H, W]`) and
+`predictions_npy/*.npy` (depth uses `[H, W]`, other modalities use `[3, H, W]`) and
 `visualizations/<modality>/*.png`. Predictions are resized back to the input
 resolution.
 
@@ -312,7 +323,9 @@ bash scripts/hypersim_albedo/download_and_preprocess_hypersim_albedo.sh         
 The two Hypersim scripts run the Marigold V1.1 preprocessors scene by scene and
 resume after interruption; see their READMEs under `scripts/`.
 
-**Training an irradiance model.** After accepting the DINOv3 terms and signing
+### Training an irradiance model
+
+After accepting the DINOv3 terms and signing
 in as above, run these commands from the repository root.
 
 ```bash
@@ -328,9 +341,53 @@ HDR color and diffuse illumination directly from Hypersim. It applies Khronos
 PBR Neutral to both at 1024 × 768. Training uses the native resolution and the
 albedo recipe, including its fixed prompt embedding, 200-image holdout, masked
 RGB L1 and DINOv3 losses, and 30k-step schedule. Irradiance LoRA training
-loads the frozen transformer weights in BF16 without quantization.
+loads the frozen transformer weights in BF16 without quantization. The
+irradiance config uses 2D convolutions for single frames in the VAE and
+omits the attention mask when every prompt token is valid. The trainer batches
+gradient norm calculations to reduce GPU synchronization.
 
-**Reproducing the depth model.**
+The irradiance config enables `torch.compile` on the repeated transformer
+blocks and the VAE encoder and decoder. The first training and validation
+steps can take longer while PyTorch compiles the graphs. Compilation preserves
+checkpoint keys, though floating-point results can differ from eager mode.
+Set `optimization.compile_qwen` to `false` for eager training. To reduce GPU
+memory use, set `optimization.gradient_checkpointing` to `true` in
+`training_irradiance.yaml`.
+
+### Publishing and reusing irradiance weights
+
+After the last optimizer update, irradiance training writes
+`checkpoint/checkpoint-final/trainables.safetensors` inside the run directory.
+Create a Hugging Face model repository using the Base template. Replace
+`OWNER` below with your account or organization and sign in with write access
+to that repository. Use `--dry_run` to preview the manifest offline.
+
+```bash
+hf auth login
+python scripts/upload_irradiance.py \
+  --run_dir output/train_runs/training_irradiance \
+  --repo_id OWNER/marigold-v2-irradiance
+```
+
+The upload contains `irradiance/trainables.safetensors` (LoRA and VAE decoder),
+the two shared albedo prompt files under `qwen_text_embeddings/`, and
+`manifest.json` with sizes and SHA-256 checksums. The script preserves the
+repository visibility and model card. Training logs and optimizer state stay local.
+
+On another instance, install this version of the code with irradiance support.
+From the project root, download the Qwen base and the exported files. Inference
+uses the BF16 transformer and requires no DINOv3 or training data.
+
+```bash
+hf download Qwen/Qwen-Image-Edit-2509 --include 'transformer/*' --include 'vae/*' \
+  --local-dir assets/checkpoints/Qwen-Image-Edit-2509
+hf download OWNER/marigold-v2-irradiance --include 'irradiance/*' --include 'qwen_text_embeddings/*' \
+  --local-dir assets/checkpoints/Marigold-V2
+python scripts/infer.py --modality irradiance --image_dir assets/examples \
+  --output_dir output/irradiance --width 1024 --height 768
+```
+
+### Reproducing the depth model
 
 ```bash
 # Stage 1: DINOv3 spatial perceptual + pixel losses on Hypersim + vKITTI (160k steps)

@@ -18,9 +18,13 @@ register_modules:
   - marigoldv2.experiments.qwen_irradiance.validation
 
 dataset: ${irradiance_dataset}
+dinov3_model_name: ${oc.env:DEPTH_ASSETS_DIR,./assets}/checkpoints/dinov3-vitb16-pretrain-lvd1689m
 validation:
   main_val_metric: irradiance_mae
 network_graph:
+  QwenImageEdit2509Step:
+    kwargs:
+      omit_redundant_mask: true
   RGBAlbedoPrediction:
     kwargs:
       output_key: irradiance_pred
@@ -34,5 +38,9 @@ loss_graph:
     gt_key: irradiance_gt
     loss_name: dinov3_gt_irradiance_spatial_loss
 optimization:
+  compile_qwen: true
+  save_final_trainables: true
+  gradient_checkpointing: false
+  single_frame_vae: true
   quantization:
     level: "none"

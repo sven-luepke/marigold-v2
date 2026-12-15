@@ -118,19 +118,18 @@ class GenericTrainer:
             pass
         return None
 
-    def _compute_grad_norm(self, params, norm_type: float = 2.0):
-        total = 0.0
+    @staticmethod
+    def _compute_grad_norm(params, norm_type: float = 2.0):
+        # Batch the reductions and transfer the norms once per device instead
+        # of synchronizing the GPU for every LoRA tensor. Keep the sum in FP64.
+        grads = {}
         for p in params:
-            if p.grad is None:
-                continue
-            try:
-                param_norm = float(p.grad.detach().norm(norm_type).cpu().item())
-            except Exception:
-                # Fallback if grad is on CPU or other device
-                param_norm = float(p.grad.detach().norm(norm_type).item())
-            total += param_norm**norm_type
-        if total == 0.0:
-            return 0.0
+            if p.grad is not None:
+                grads.setdefault(p.grad.device, []).append(p.grad.detach())
+        total = 0.0
+        for group in grads.values():
+            norms = torch._foreach_norm(group, norm_type)
+            total += sum(v**norm_type for v in torch.stack(norms).tolist())
         return total ** (1.0 / norm_type)
 
     def _log_saved_visualizations_to_tensorboard(

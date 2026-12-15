@@ -122,6 +122,10 @@ class QwenImageEdit2509Step:
         ).contiguous()  # [N_ctx, L]
         if self.prompt_mask_cpu.dtype != torch.bool:
             self.prompt_mask_cpu = self.prompt_mask_cpu > 0
+        # An all-valid mask can block faster attention kernels. Check the
+        # fixed prompt once on CPU and keep masking for any padded prompts.
+        if kwargs.get("omit_redundant_mask", False) and self.prompt_mask_cpu.all():
+            self.prompt_mask_cpu = None
 
         self.predict_eps = kwargs.get("predict_eps", False)
         self.predict_vel = kwargs.get("predict_vel", True)
@@ -155,9 +159,11 @@ class QwenImageEdit2509Step:
         prompt_embeds = self._match_batch(self.prompt_embeds_cpu, B).to(
             device=device, dtype=run_dtype, non_blocking=True
         )
-        prompt_mask = self._match_batch(self.prompt_mask_cpu, B).to(
-            device=device, dtype=torch.bool, non_blocking=True
-        )
+        prompt_mask = None
+        if self.prompt_mask_cpu is not None:
+            prompt_mask = self._match_batch(self.prompt_mask_cpu, B).to(
+                device=device, non_blocking=True
+            )
 
         packed = QwenImageEditPipeline._pack_latents(
             model_input_4d, batch_size=B, num_channels_latents=C, height=H, width=W
@@ -166,7 +172,6 @@ class QwenImageEdit2509Step:
         # Fixed timestep t = 0.499, computed in bf16 exactly as during training.
         timestep = torch.full((B,), 499.0, device=device, dtype=run_dtype) / 1000.0
         img_shapes = [[(1, H // 2, W // 2)]] * B
-        txt_seq_lens = prompt_mask.sum(dim=1).tolist()
         attention_kwargs = getattr(diffuser, "attention_kwargs", None) or {}
         call_kwargs = dict(
             hidden_states=packed,
@@ -174,7 +179,6 @@ class QwenImageEdit2509Step:
             encoder_hidden_states=prompt_embeds,
             encoder_hidden_states_mask=prompt_mask,
             img_shapes=img_shapes,
-            txt_seq_lens=txt_seq_lens,
             guidance=None,
             attention_kwargs=attention_kwargs,
         )

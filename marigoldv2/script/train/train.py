@@ -607,6 +607,14 @@ def main():
 
     trainer.train()
 
+    # Scheduled checkpoints precede optimizer.step(). Export the weights after
+    # the last update separately, without optimizer or RNG state.
+    if (
+        cfg.optimization.get("save_final_trainables", False)
+        and trainer.global_step == trainer.max_global_step
+    ):
+        save_hook([], [], Path(cfg.out_dir_run) / "checkpoint" / "checkpoint-final")
+
 
 if __name__ == "__main__":
     main()

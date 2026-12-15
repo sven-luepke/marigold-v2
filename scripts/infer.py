@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Marigold V2 depth, normals, or albedo inference on a folder of images."""
+"""Run Marigold V2 depth, normals, albedo, or irradiance inference on an image folder."""
 
 from __future__ import annotations
 
@@ -43,6 +43,15 @@ MODALITIES = {
         "output_color_space": "srgb",
         "visualizer": "VisualizeFolderAlbedo",
         "visualization_folder": "visualizations/albedo",
+    },
+    "irradiance": {
+        "checkpoint": MARIGOLD_CHECKPOINTS / "irradiance",
+        "embed_prefix": "qwen_edit_2509_qwen_albedo_rgb_dummy512",
+        "prediction_key": "out/irradiance_pred",
+        "adapter": "FolderRGBAlbedoPrediction",
+        "output_color_space": "linear",
+        "visualizer": "VisualizeFolderAlbedo",
+        "visualization_folder": "visualizations/irradiance",
     },
 }
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -140,7 +149,7 @@ def _build_config(
         "transform": [read_rgb, resize],
         "validation_steps": validation_steps,
     }
-    return {
+    result = {
         "base_config": [str(BASE_CONFIG)],
         "register_modules": register_modules,
         "random_seed": seed,
@@ -177,6 +186,16 @@ def _build_config(
             },
         },
     }
+    if modality == "irradiance":
+        # Match the BF16 backbone and single-frame path used during training.
+        result["optimization"] = {
+            "quantization": {"level": "none"},
+            "single_frame_vae": True,
+        }
+        result["network_graph"]["QwenImageEdit2509Step"]["kwargs"][
+            "omit_redundant_mask"
+        ] = True
+    return result
 
 
 def _parse_args() -> argparse.Namespace:

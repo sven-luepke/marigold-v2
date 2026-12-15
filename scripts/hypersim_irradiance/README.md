@@ -11,6 +11,9 @@ albedo data. The default output and work directories are
 `assets/datasets/hypersim_irradiance_work`. For a custom output directory, set
 `HYPERSIM_IRRADIANCE_DATASET_DIR` for both preprocessing and training. Set
 `WORK_DIR` to change the staging location. Rerunning skips completed scenes.
+Workers fetch only the frames in the split files using HTTP range requests.
+Each worker downloads the next RGB/illumination pair while converting the
+current one. The default is 16 processes. Set `WORKERS` to adjust concurrency.
 
 Both passes use [Khronos PBR Neutral](https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/README.md)
 at unit exposure, with negative inputs clamped to zero. The RGB PNG uses the
