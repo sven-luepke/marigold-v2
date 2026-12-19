@@ -7,6 +7,11 @@
 > inference, and [checkpoint export](#publishing-and-reusing-irradiance-weights).
 > See the [trained weights and example predictions](https://huggingface.co/KnighTec/marigold-v2-irradiance).
 >
+> [Buffer2RGB on Hugging Face](https://huggingface.co/KnighTec/Buffer2RGB-FLUX2-Klein-4B)
+> uses this fork’s irradiance estimates together with albedo and surface normals
+> to render a more photographic version of a game screenshot. The release includes
+> the step 10,000 FLUX.2 adapter and an end-to-end inference script.
+>
 > **Training speed within this fork.** Compiling the transformer blocks and VAE
 > with `torch.compile` increased throughput by **48%** over this fork's optimized
 > eager mode. Mean step time fell from **0.981 s to 0.663 s** and peak allocated
